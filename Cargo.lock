@@ -2764,6 +2764,7 @@ dependencies = [
  "jiff",
  "jj-core-proc-macros",
  "maplit",
+ "memchr",
  "pollster",
  "ref-cast",
  "regex",
