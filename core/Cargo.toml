@@ -37,6 +37,7 @@ interim = { workspace = true }
 itertools = { workspace = true }
 jiff = { workspace = true }
 jj-core-proc-macros = { workspace = true }
+memchr = { workspace = true }
 pollster = { workspace = true }
 ref-cast = { workspace = true }
 regex = { workspace = true }

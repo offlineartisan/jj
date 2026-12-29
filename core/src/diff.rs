@@ -32,13 +32,19 @@ use smallvec::smallvec;
 
 /// Splits `text` into lines, including the trailing newline of each line.
 pub fn find_line_ranges(text: &[u8]) -> Vec<Range<usize>> {
-    text.split_inclusive(|b| *b == b'\n')
-        .scan(0, |total, line| {
-            let start = *total;
-            *total += line.len();
-            Some(start..*total)
-        })
-        .collect()
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    for end in memchr::memchr_iter(b'\n', text) {
+        ranges.push(start..end + 1);
+        start = end + 1;
+    }
+    if start < text.len() {
+        ranges.push(start..text.len());
+    }
+    ranges
 }
 
 fn is_word_byte(b: u8) -> bool {
@@ -51,34 +57,165 @@ fn is_word_byte(b: u8) -> bool {
     )
 }
 
+/// Classifies 8 bytes in parallel into an 8-bit word-byte mask where bit `k` is
+/// set iff little-endian byte `k` satisfies `is_word_byte`.
+///
+/// Clearing bit 7 of each byte into `lo` (`0x00..=0x7F`) keeps every per-lane
+/// addition carry-free (`lo + c <= 0xFF`), setting bit 7 iff `lo >= 0x80 - c`:
+/// - `hi`: `b >= 0x80` (multi-byte UTF-8)
+/// - `alpha`: `lo | 0x20` in `b'a'..=b'z'` (`0x61..=0x7A`):
+///   `+ 0x1F` sets bit 7 iff `>= 0x61`; `+ 0x05` clears bit 7 iff `<= 0x7A`
+/// - `digit`: `lo` in `b'0'..=b'9'` (`0x30..=0x39`):
+///   `+ 0x50` sets bit 7 iff `>= 0x30`; `+ 0x46` clears bit 7 iff `<= 0x39`
+/// - `under`: `lo == b'_'` (`0x5F`):
+///   `x = lo ^ 0x5F` is in `0x00..=0x7F`, so `!(x + 0x7F)` sets bit 7 iff `x == 0`
+///
+/// Multiplying the lane-MSB mask (`0x80` per matching byte) by
+/// `0x0002_0408_1020_4081` packs bits `{7, 15, 23, 31, 39, 47, 55, 63}` into
+/// bits `{56..63}` with no cross-lane carry.
+#[inline(always)]
+fn word_movemask8(w: u64) -> u64 {
+    const HI_BITS: u64 = 0x8080_8080_8080_8080;
+    const LO_BITS: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    const TO_LOWER: u64 = 0x2020_2020_2020_2020;
+
+    let hi = w & HI_BITS;
+    let lo = w & LO_BITS;
+    let lower = lo | TO_LOWER;
+    let alpha =
+        lower.wrapping_add(0x1F1F_1F1F_1F1F_1F1F) & !lower.wrapping_add(0x0505_0505_0505_0505);
+    let digit = lo.wrapping_add(0x5050_5050_5050_5050) & !lo.wrapping_add(0x4646_4646_4646_4646);
+    let under = !(lo ^ 0x5F5F_5F5F_5F5F_5F5F).wrapping_add(0x7F7F_7F7F_7F7F_7F7F);
+    let mask = (hi | alpha | digit | under) & HI_BITS;
+    mask.wrapping_mul(0x0002_0408_1020_4081) >> 56
+}
+
+/// Classifies 32 bytes into a 32-bit word-byte mask where bit `k` is set iff
+/// `is_word_byte(chunk[k])`.
+#[inline(always)]
+fn word_movemask32(chunk: &[u8; 32]) -> u32 {
+    let mut mask = 0u32;
+    for (i, word) in chunk.as_chunks::<8>().0.iter().enumerate() {
+        mask |= (word_movemask8(u64::from_le_bytes(*word)) as u32) << (i * 8);
+    }
+    mask
+}
+
 /// Finds the ranges of words in `text`. Bytes outside these ranges aren't
 /// part of any word.
 pub fn find_word_ranges(text: &[u8]) -> Vec<Range<usize>> {
-    let mut word_ranges = vec![];
-    let mut word_start_pos = 0;
+    if text.len() < 32 {
+        let mut word_ranges = Vec::new();
+        let mut word_start = 0;
+        let mut in_word = false;
+        for (i, &b) in text.iter().enumerate() {
+            if in_word && !is_word_byte(b) {
+                in_word = false;
+                word_ranges.push(word_start..i);
+            } else if !in_word && is_word_byte(b) {
+                in_word = true;
+                word_start = i;
+            }
+        }
+        if in_word {
+            word_ranges.push(word_start..text.len());
+        }
+        return word_ranges;
+    }
+    find_word_ranges_swar(text)
+}
+
+#[inline(never)]
+fn find_word_ranges_swar(text: &[u8]) -> Vec<Range<usize>> {
+    let mut word_ranges = Vec::new();
+    let mut word_start = 0;
     let mut in_word = false;
-    for (i, b) in text.iter().enumerate() {
-        if in_word && !is_word_byte(*b) {
+    let (chunks, remainder) = text.as_chunks::<32>();
+    let mut offset = 0;
+
+    for chunk in chunks {
+        let mask = word_movemask32(chunk);
+        // Bit k is 1 iff word-byte state flips at `offset + k` relative to the
+        // preceding byte (`in_word` carries bit 31 from the prior chunk).
+        let mut trans = mask ^ ((mask << 1) | u32::from(in_word));
+        if in_word && trans != 0 {
+            let end = offset + trans.trailing_zeros() as usize;
+            word_ranges.push(word_start..end);
             in_word = false;
-            word_ranges.push(word_start_pos..i);
-            word_start_pos = i;
-        } else if !in_word && is_word_byte(*b) {
+            trans &= trans - 1;
+        }
+        while trans != 0 {
+            let start = offset + trans.trailing_zeros() as usize;
+            trans &= trans - 1;
+            if trans == 0 {
+                word_start = start;
+                in_word = true;
+                break;
+            }
+            let end = offset + trans.trailing_zeros() as usize;
+            trans &= trans - 1;
+            word_ranges.push(start..end);
+        }
+        offset += 32;
+    }
+
+    for (i, &b) in remainder.iter().enumerate() {
+        let pos = offset + i;
+        if in_word && !is_word_byte(b) {
+            in_word = false;
+            word_ranges.push(word_start..pos);
+        } else if !in_word && is_word_byte(b) {
             in_word = true;
-            word_start_pos = i;
+            word_start = pos;
         }
     }
-    if in_word && word_start_pos < text.len() {
-        word_ranges.push(word_start_pos..text.len());
+    if in_word {
+        word_ranges.push(word_start..text.len());
     }
     word_ranges
 }
 
 /// Finds the ranges of non-word bytes in `text`, one range per byte.
 pub fn find_nonword_ranges(text: &[u8]) -> Vec<Range<usize>> {
-    text.iter()
-        .positions(|b| !is_word_byte(*b))
-        .map(|i| i..i + 1)
-        .collect()
+    if text.len() < 32 {
+        let mut ranges = Vec::new();
+        for (i, &b) in text.iter().enumerate() {
+            if !is_word_byte(b) {
+                ranges.push(i..i + 1);
+            }
+        }
+        return ranges;
+    }
+    find_nonword_ranges_swar(text)
+}
+
+#[inline(never)]
+fn find_nonword_ranges_swar(text: &[u8]) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let (chunks, remainder) = text.as_chunks::<32>();
+    let mut offset = 0;
+
+    for chunk in chunks {
+        let mut nonword = !word_movemask32(chunk);
+        if nonword == u32::MAX {
+            ranges.extend((offset..offset + 32).map(|pos| pos..pos + 1));
+        } else {
+            while nonword != 0 {
+                let pos = offset + nonword.trailing_zeros() as usize;
+                ranges.push(pos..pos + 1);
+                nonword &= nonword - 1;
+            }
+        }
+        offset += 32;
+    }
+
+    for (i, &b) in remainder.iter().enumerate() {
+        if !is_word_byte(b) {
+            let pos = offset + i;
+            ranges.push(pos..pos + 1);
+        }
+    }
+    ranges
 }
 
 fn bytes_ignore_all_whitespace(text: &[u8]) -> impl Iterator<Item = u8> {
@@ -1165,6 +1302,181 @@ mod tests {
             find_word_ranges(b"fn find_words(text: &[u8])"),
             vec![0..2, 3..13, 14..18, 22..24]
         );
+    }
+
+    fn find_line_ranges_scalar(text: &[u8]) -> Vec<Range<usize>> {
+        text.split_inclusive(|b| *b == b'\n')
+            .scan(0, |total, line| {
+                let start = *total;
+                *total += line.len();
+                Some(start..*total)
+            })
+            .collect()
+    }
+
+    fn find_word_ranges_scalar(text: &[u8]) -> Vec<Range<usize>> {
+        let mut word_ranges = vec![];
+        let mut word_start_pos = 0;
+        let mut in_word = false;
+        for (i, b) in text.iter().enumerate() {
+            if in_word && !is_word_byte(*b) {
+                in_word = false;
+                word_ranges.push(word_start_pos..i);
+                word_start_pos = i;
+            } else if !in_word && is_word_byte(*b) {
+                in_word = true;
+                word_start_pos = i;
+            }
+        }
+        if in_word && word_start_pos < text.len() {
+            word_ranges.push(word_start_pos..text.len());
+        }
+        word_ranges
+    }
+
+    fn find_nonword_ranges_scalar(text: &[u8]) -> Vec<Range<usize>> {
+        text.iter()
+            .positions(|b| !is_word_byte(*b))
+            .map(|i| i..i + 1)
+            .collect()
+    }
+
+    #[test]
+    fn test_word_movemask8_exhaustive() {
+        // Test every byte value in every lane with both 0x00 and 0x7F/0xFF neighbors
+        // to detect any cross-lane carry or off-by-one threshold error.
+        for fill in [0x00u8, 0x5Fu8, 0x7Fu8, 0xFFu8] {
+            let fill_word = is_word_byte(fill);
+            for b in 0u8..=255 {
+                let b_word = is_word_byte(b);
+                for lane in 0..8 {
+                    let mut bytes = [fill; 8];
+                    bytes[lane] = b;
+                    let mask = word_movemask8(u64::from_le_bytes(bytes));
+                    let expected = if fill_word {
+                        if b_word { 0xFF } else { 0xFF ^ (1 << lane) }
+                    } else if b_word {
+                        1 << lane
+                    } else {
+                        0
+                    };
+                    assert_eq!(mask, expected, "byte={b:#04x} lane={lane} fill={fill:#04x}");
+                }
+            }
+        }
+
+        // Test all 256 output bit patterns.
+        for pat in 0u64..256 {
+            let mut bytes = [b'@'; 8];
+            for (lane, slot) in bytes.iter_mut().enumerate() {
+                if (pat >> lane) & 1 != 0 {
+                    *slot = b'Z';
+                }
+            }
+            assert_eq!(word_movemask8(u64::from_le_bytes(bytes)), pat);
+        }
+    }
+
+    #[test]
+    fn test_find_line_ranges_chunk_and_edge_cases() {
+        let cases: &[&[u8]] = &[
+            b"",
+            b"\n",
+            b"\n\n\n\n",
+            b"\r\n\r\n",
+            b"a\r\nb\r\nc\r",
+            b"first\nsecond\nthird",
+            &[b'a'; 100],
+            &[b'\n'; 100],
+        ];
+        for &case in cases {
+            assert_eq!(find_line_ranges(case), find_line_ranges_scalar(case));
+        }
+        for len in 0..=135 {
+            let text: Vec<u8> = (0..len)
+                .map(|i| if i % 11 == 3 { b'\n' } else { b'x' })
+                .collect();
+            assert_eq!(find_line_ranges(&text), find_line_ranges_scalar(&text));
+        }
+    }
+
+    #[test]
+    fn test_find_word_and_nonword_ranges_chunk_boundaries() {
+        let all_bytes: Vec<u8> = (0u8..=255).collect();
+        let all_bytes_rev: Vec<u8> = (0u8..=255).rev().collect();
+        let boundary_bytes = [
+            0x00u8, 0x09, 0x0A, 0x0D, 0x20, 0x2F, 0x30, 0x39, 0x3A, 0x40, 0x41, 0x5A, 0x5B, 0x5E,
+            0x5F, 0x60, 0x61, 0x7A, 0x7B, 0x7E, 0x7F, 0x80, 0xC2, 0xFF,
+        ];
+        let mut pairs = Vec::new();
+        for &a in &boundary_bytes {
+            for &b in &boundary_bytes {
+                pairs.push(a);
+                pairs.push(b);
+            }
+        }
+
+        // Targeted 32-byte chunk-boundary transitions:
+        // - word crossing multiple full chunks (in_word stays true with trans == 0)
+        // - word starting at byte 31 and ending at byte 32 or later
+        // - 32-byte all-nonword fast path vs 31-of-32 nonword (1 word byte at each slot)
+        let mut word_at_31 = vec![b' '; 64];
+        word_at_31[31] = b'a';
+        let mut word_across_32 = vec![b' '; 64];
+        word_across_32[31] = b'a';
+        word_across_32[32] = b'b';
+        let mut word_ends_at_32 = vec![b'a'; 64];
+        word_ends_at_32[32] = b' ';
+        let mut near_all_nonword = vec![b' '; 64];
+        near_all_nonword[0] = b'_';
+        near_all_nonword[63] = b'9';
+
+        let cases: Vec<Vec<u8>> = vec![
+            vec![],
+            all_bytes,
+            all_bytes_rev,
+            pairs,
+            vec![b'a'; 100],
+            vec![b' '; 100],
+            word_at_31,
+            word_across_32,
+            word_ends_at_32,
+            near_all_nonword,
+            "⊢ café_naïve(α, β) -> 错误 + 🦀!\n".repeat(4).into_bytes(),
+        ];
+
+        for case in &cases {
+            assert_eq!(find_word_ranges(case), find_word_ranges_scalar(case));
+            assert_eq!(find_nonword_ranges(case), find_nonword_ranges_scalar(case));
+        }
+
+        for len in 0..=135 {
+            let text: Vec<u8> = (0..len)
+                .map(|i| match i % 7 {
+                    0 => b'a',
+                    1 => b'Z',
+                    2 => b'_',
+                    3 => b'0',
+                    4 => b' ',
+                    5 => b'\n',
+                    _ => 0xC3,
+                })
+                .collect();
+            assert_eq!(find_word_ranges(&text), find_word_ranges_scalar(&text));
+            assert_eq!(
+                find_nonword_ranges(&text),
+                find_nonword_ranges_scalar(&text)
+            );
+        }
+    }
+
+    #[test]
+    fn test_find_nonword_ranges_basic() {
+        assert_eq!(find_nonword_ranges(b""), no_ranges());
+        assert_eq!(find_nonword_ranges(b"Abc_123"), no_ranges());
+        assert_eq!(find_nonword_ranges(b"+-*/"), vec![0..1, 1..2, 2..3, 3..4]);
+        assert_eq!(find_nonword_ranges(b"a b\nc"), vec![1..2, 3..4]);
+        assert_eq!(find_nonword_ranges("⊢ a!".as_bytes()), vec![3..4, 5..6]);
     }
 
     #[test]
